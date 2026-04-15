@@ -5,3 +5,20 @@ __pycache__
 *.npz
 kitti_data
 models
+
+# Ignore the virtual environment
+monodepth_env/
+venv/
+env/
+
+# Ignore training logs and weights
+logs/
+*.tfevents.*
+models/
+
+# Ignore Python cache
+__pycache__/
+*.py[cod]
+
+# orignal booster images
+PreProcess/balanced

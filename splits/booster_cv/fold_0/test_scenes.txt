@@ -1,0 +1,8 @@
+Cooker1
+Lunch
+Microwave
+Moka1
+OilCan
+Pots1
+Sink
+Tablet

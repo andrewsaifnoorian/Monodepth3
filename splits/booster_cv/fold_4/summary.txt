@@ -1,0 +1,13 @@
+fold=4
+train_side=both
+val_side=both
+test_side=l
+train_scenes=27
+train_frames=153
+train_samples=306
+val_scenes=4
+val_frames=31
+val_samples=62
+test_scenes=7
+test_frames=44
+test_samples=44

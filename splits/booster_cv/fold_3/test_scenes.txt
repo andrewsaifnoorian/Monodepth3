@@ -1,0 +1,7 @@
+Door
+Fridge
+Mirror
+Oven1
+Shower
+Toilet
+Vodka

@@ -1,0 +1,8 @@
+Bedroom
+Bottle
+BottledWater
+Bucket
+Cosmetics
+Moka
+Oven2
+TV

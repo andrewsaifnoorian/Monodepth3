@@ -1,0 +1,8 @@
+Bathroom
+Bottles1
+Canteen
+Case
+CashBox
+CoffeeMaker
+Motorcycle
+TV2

@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 
 import numpy as np
 import time
+import cv2
+from datasets.booster_eval_dataset import BoosterEvalDataset
 
 import torch
 import torch.nn.functional as F
@@ -24,6 +26,8 @@ from layers import *
 import datasets
 import networks
 from IPython import embed
+
+cv2.setNumThreads(0)
 
 
 class Trainer:
@@ -42,7 +46,9 @@ class Trainer:
 
         self.num_scales = len(self.opt.scales)
         self.num_input_frames = len(self.opt.frame_ids)
-        self.num_pose_frames = 2 if self.opt.pose_model_input == "pairs" else self.num_input_frames
+        self.num_pose_frames = (
+            2 if self.opt.pose_model_input == "pairs" else self.num_input_frames
+        )
 
         assert self.opt.frame_ids[0] == 0, "frame_ids must start with 0"
 
@@ -52,12 +58,14 @@ class Trainer:
             self.opt.frame_ids.append("s")
 
         self.models["encoder"] = networks.ResnetEncoder(
-            self.opt.num_layers, self.opt.weights_init == "pretrained")
+            self.opt.num_layers, self.opt.weights_init == "pretrained"
+        )
         self.models["encoder"].to(self.device)
         self.parameters_to_train += list(self.models["encoder"].parameters())
 
         self.models["depth"] = networks.DepthDecoder(
-            self.models["encoder"].num_ch_enc, self.opt.scales)
+            self.models["encoder"].num_ch_enc, self.opt.scales
+        )
         self.models["depth"].to(self.device)
         self.parameters_to_train += list(self.models["depth"].parameters())
 
@@ -66,42 +74,56 @@ class Trainer:
                 self.models["pose_encoder"] = networks.ResnetEncoder(
                     self.opt.num_layers,
                     self.opt.weights_init == "pretrained",
-                    num_input_images=self.num_pose_frames)
+                    num_input_images=self.num_pose_frames,
+                )
 
                 self.models["pose_encoder"].to(self.device)
-                self.parameters_to_train += list(self.models["pose_encoder"].parameters())
+                self.parameters_to_train += list(
+                    self.models["pose_encoder"].parameters()
+                )
 
                 self.models["pose"] = networks.PoseDecoder(
                     self.models["pose_encoder"].num_ch_enc,
                     num_input_features=1,
-                    num_frames_to_predict_for=2)
+                    num_frames_to_predict_for=2,
+                )
 
             elif self.opt.pose_model_type == "shared":
                 self.models["pose"] = networks.PoseDecoder(
-                    self.models["encoder"].num_ch_enc, self.num_pose_frames)
+                    self.models["encoder"].num_ch_enc, self.num_pose_frames
+                )
 
             elif self.opt.pose_model_type == "posecnn":
                 self.models["pose"] = networks.PoseCNN(
-                    self.num_input_frames if self.opt.pose_model_input == "all" else 2)
+                    self.num_input_frames if self.opt.pose_model_input == "all" else 2
+                )
 
             self.models["pose"].to(self.device)
             self.parameters_to_train += list(self.models["pose"].parameters())
 
         if self.opt.predictive_mask:
-            assert self.opt.disable_automasking, \
-                "When using predictive_mask, please disable automasking with --disable_automasking"
+            assert (
+                self.opt.disable_automasking
+            ), "When using predictive_mask, please disable automasking with --disable_automasking"
 
             # Our implementation of the predictive masking baseline has the the same architecture
             # as our depth decoder. We predict a separate mask for each source frame.
             self.models["predictive_mask"] = networks.DepthDecoder(
-                self.models["encoder"].num_ch_enc, self.opt.scales,
-                num_output_channels=(len(self.opt.frame_ids) - 1))
+                self.models["encoder"].num_ch_enc,
+                self.opt.scales,
+                num_output_channels=(len(self.opt.frame_ids) - 1),
+            )
             self.models["predictive_mask"].to(self.device)
-            self.parameters_to_train += list(self.models["predictive_mask"].parameters())
+            self.parameters_to_train += list(
+                self.models["predictive_mask"].parameters()
+            )
 
-        self.model_optimizer = optim.Adam(self.parameters_to_train, self.opt.learning_rate)
+        self.model_optimizer = optim.Adam(
+            self.parameters_to_train, self.opt.learning_rate
+        )
         self.model_lr_scheduler = optim.lr_scheduler.StepLR(
-            self.model_optimizer, self.opt.scheduler_step_size, 0.1)
+            self.model_optimizer, self.opt.scheduler_step_size, 0.1
+        )
 
         if self.opt.load_weights_folder is not None:
             self.load_model()
@@ -111,31 +133,88 @@ class Trainer:
         print("Training is using:\n  ", self.device)
 
         # data
-        datasets_dict = {"kitti": datasets.KITTIRAWDataset,
-                         "kitti_odom": datasets.KITTIOdomDataset}
+        datasets_dict = {
+            "kitti": datasets.KITTIRAWDataset,
+            "kitti_odom": datasets.KITTIOdomDataset,
+            "booster": datasets.BoosterDataset,
+        }
         self.dataset = datasets_dict[self.opt.dataset]
 
-        fpath = os.path.join(os.path.dirname(__file__), "splits", self.opt.split, "{}_files.txt")
+        fpath = os.path.join(
+            os.path.dirname(__file__), "splits", self.opt.split, "{}_files.txt"
+        )
 
         train_filenames = readlines(fpath.format("train"))
         val_filenames = readlines(fpath.format("val"))
-        img_ext = '.png' if self.opt.png else '.jpg'
+
+        self.gt_data_path = (
+            self.opt.gt_data_path
+            if self.opt.gt_data_path is not None
+            else self.opt.data_path
+        )
+
+        self.val_metric_loader = None
+        if self.opt.dataset == "booster":
+            self.val_metric_dataset = BoosterEvalDataset(
+                data_path=self.opt.data_path,
+                gt_data_path=self.gt_data_path,
+                filenames=val_filenames,
+                height=self.opt.height,
+                width=self.opt.width,
+            )
+
+            self.val_metric_loader = DataLoader(
+                self.val_metric_dataset,
+                batch_size=1,  # safest and simplest
+                shuffle=False,
+                num_workers=self.opt.num_workers,
+                pin_memory=True,
+                drop_last=False,
+            )
+
+        img_ext = ".png" if self.opt.png else ".jpg"
 
         num_train_samples = len(train_filenames)
-        self.num_total_steps = num_train_samples // self.opt.batch_size * self.opt.num_epochs
+        self.num_total_steps = (
+            num_train_samples // self.opt.batch_size * self.opt.num_epochs
+        )
 
         train_dataset = self.dataset(
-            self.opt.data_path, train_filenames, self.opt.height, self.opt.width,
-            self.opt.frame_ids, 4, is_train=True, img_ext=img_ext)
+            self.opt.data_path,
+            train_filenames,
+            self.opt.height,
+            self.opt.width,
+            self.opt.frame_ids,
+            4,
+            is_train=True,
+            img_ext=img_ext,
+        )
         self.train_loader = DataLoader(
-            train_dataset, self.opt.batch_size, True,
-            num_workers=self.opt.num_workers, pin_memory=True, drop_last=True)
+            train_dataset,
+            self.opt.batch_size,
+            True,
+            num_workers=self.opt.num_workers,
+            pin_memory=True,
+            drop_last=True,
+        )
         val_dataset = self.dataset(
-            self.opt.data_path, val_filenames, self.opt.height, self.opt.width,
-            self.opt.frame_ids, 4, is_train=False, img_ext=img_ext)
+            self.opt.data_path,
+            val_filenames,
+            self.opt.height,
+            self.opt.width,
+            self.opt.frame_ids,
+            4,
+            is_train=False,
+            img_ext=img_ext,
+        )
         self.val_loader = DataLoader(
-            val_dataset, self.opt.batch_size, True,
-            num_workers=self.opt.num_workers, pin_memory=True, drop_last=True)
+            val_dataset,
+            self.opt.batch_size,
+            False,
+            num_workers=self.opt.num_workers,
+            pin_memory=True,
+            drop_last=True,
+        )
         self.val_iter = iter(self.val_loader)
 
         self.writers = {}
@@ -149,8 +228,8 @@ class Trainer:
         self.backproject_depth = {}
         self.project_3d = {}
         for scale in self.opt.scales:
-            h = self.opt.height // (2 ** scale)
-            w = self.opt.width // (2 ** scale)
+            h = self.opt.height // (2**scale)
+            w = self.opt.width // (2**scale)
 
             self.backproject_depth[scale] = BackprojectDepth(self.opt.batch_size, h, w)
             self.backproject_depth[scale].to(self.device)
@@ -159,47 +238,90 @@ class Trainer:
             self.project_3d[scale].to(self.device)
 
         self.depth_metric_names = [
-            "de/abs_rel", "de/sq_rel", "de/rms", "de/log_rms", "da/a1", "da/a2", "da/a3"]
+            "de/abs_rel",
+            "de/sq_rel",
+            "de/rms",
+            "de/log_rms",
+            "da/a1",
+            "da/a2",
+            "da/a3",
+        ]
 
         print("Using split:\n  ", self.opt.split)
-        print("There are {:d} training items and {:d} validation items\n".format(
-            len(train_dataset), len(val_dataset)))
+        print(
+            "There are {:d} training items and {:d} validation items\n".format(
+                len(train_dataset), len(val_dataset)
+            )
+        )
 
         self.save_opts()
 
     def set_train(self):
-        """Convert all models to training mode
-        """
+        """Convert all models to training mode"""
         for m in self.models.values():
             m.train()
 
     def set_eval(self):
-        """Convert all models to testing/evaluation mode
-        """
+        """Convert all models to testing/evaluation mode"""
         for m in self.models.values():
             m.eval()
 
     def train(self):
-        """Run the entire training pipeline
-        """
+        """Run the entire training pipeline"""
         self.epoch = 0
         self.step = 0
         self.start_time = time.time()
+
         for self.epoch in range(self.opt.num_epochs):
-            self.run_epoch()
+            train_epoch_loss = self.run_epoch()
+            val_photometric_loss = self.val_epoch()
+            val_metrics = self.val_epoch_rmse()
+
+            self.writers["train"].add_scalar("epoch_loss", train_epoch_loss, self.epoch)
+            self.writers["val"].add_scalar(
+                "epoch_photometric_loss", val_photometric_loss, self.epoch
+            )
+
+            if val_metrics is not None:
+                self.writers["val"].add_scalar("rmse", val_metrics["rmse"], self.epoch)
+                self.writers["val"].add_scalar(
+                    "abs_rel", val_metrics["abs_rel"], self.epoch
+                )
+                self.writers["val"].add_scalar(
+                    "rmse_log", val_metrics["rmse_log"], self.epoch
+                )
+                self.writers["val"].add_scalar("a1", val_metrics["a1"], self.epoch)
+                self.writers["val"].add_scalar("a2", val_metrics["a2"], self.epoch)
+                self.writers["val"].add_scalar("a3", val_metrics["a3"], self.epoch)
+
+                print(
+                    "END OF EPOCH {:>3} | train_epoch_loss: {:.6f} | val_photo: {:.6f} | "
+                    "val_rmse: {:.6f} | val_abs_rel: {:.6f}".format(
+                        self.epoch,
+                        train_epoch_loss,
+                        val_photometric_loss,
+                        val_metrics["rmse"],
+                        val_metrics["abs_rel"],
+                    )
+                )
+            else:
+                print(
+                    "END OF EPOCH {:>3} | train_epoch_loss: {:.6f} | val_photo: {:.6f}".format(
+                        self.epoch, train_epoch_loss, val_photometric_loss
+                    )
+                )
+
             if (self.epoch + 1) % self.opt.save_frequency == 0:
                 self.save_model()
 
     def run_epoch(self):
-        """Run a single epoch of training and validation
-        """
-        self.model_lr_scheduler.step()
-
+        """Run a single epoch of training and return average training loss"""
         print("Training")
         self.set_train()
 
-        for batch_idx, inputs in enumerate(self.train_loader):
+        epoch_losses = []
 
+        for batch_idx, inputs in enumerate(self.train_loader):
             before_op_time = time.time()
 
             outputs, losses = self.process_batch(inputs)
@@ -209,6 +331,7 @@ class Trainer:
             self.model_optimizer.step()
 
             duration = time.time() - before_op_time
+            epoch_losses.append(losses["loss"].item())
 
             # log less frequently after the first 2000 steps to save time & disk space
             early_phase = batch_idx % self.opt.log_frequency == 0 and self.step < 2000
@@ -221,20 +344,25 @@ class Trainer:
                     self.compute_depth_losses(inputs, outputs, losses)
 
                 self.log("train", inputs, outputs, losses)
-                self.val()
 
             self.step += 1
 
+        # move scheduler step to end of epoch
+        self.model_lr_scheduler.step()
+
+        return float(np.mean(epoch_losses))
+
     def process_batch(self, inputs):
-        """Pass a minibatch through the network and generate images and losses
-        """
+        """Pass a minibatch through the network and generate images and losses"""
         for key, ipt in inputs.items():
             inputs[key] = ipt.to(self.device)
 
         if self.opt.pose_model_type == "shared":
             # If we are using a shared encoder for both depth and pose (as advocated
             # in monodepthv1), then all images are fed separately through the depth encoder.
-            all_color_aug = torch.cat([inputs[("color_aug", i, 0)] for i in self.opt.frame_ids])
+            all_color_aug = torch.cat(
+                [inputs[("color_aug", i, 0)] for i in self.opt.frame_ids]
+            )
             all_features = self.models["encoder"](all_color_aug)
             all_features = [torch.split(f, self.opt.batch_size) for f in all_features]
 
@@ -260,8 +388,7 @@ class Trainer:
         return outputs, losses
 
     def predict_poses(self, inputs, features):
-        """Predict poses between input frames for monocular sequences.
-        """
+        """Predict poses between input frames for monocular sequences."""
         outputs = {}
         if self.num_pose_frames == 2:
             # In this setting, we compute the pose to each source frame via a
@@ -271,7 +398,9 @@ class Trainer:
             if self.opt.pose_model_type == "shared":
                 pose_feats = {f_i: features[f_i] for f_i in self.opt.frame_ids}
             else:
-                pose_feats = {f_i: inputs["color_aug", f_i, 0] for f_i in self.opt.frame_ids}
+                pose_feats = {
+                    f_i: inputs["color_aug", f_i, 0] for f_i in self.opt.frame_ids
+                }
 
             for f_i in self.opt.frame_ids[1:]:
                 if f_i != "s":
@@ -282,7 +411,9 @@ class Trainer:
                         pose_inputs = [pose_feats[0], pose_feats[f_i]]
 
                     if self.opt.pose_model_type == "separate_resnet":
-                        pose_inputs = [self.models["pose_encoder"](torch.cat(pose_inputs, 1))]
+                        pose_inputs = [
+                            self.models["pose_encoder"](torch.cat(pose_inputs, 1))
+                        ]
                     elif self.opt.pose_model_type == "posecnn":
                         pose_inputs = torch.cat(pose_inputs, 1)
 
@@ -292,13 +423,20 @@ class Trainer:
 
                     # Invert the matrix if the frame id is negative
                     outputs[("cam_T_cam", 0, f_i)] = transformation_from_parameters(
-                        axisangle[:, 0], translation[:, 0], invert=(f_i < 0))
+                        axisangle[:, 0], translation[:, 0], invert=(f_i < 0)
+                    )
 
         else:
             # Here we input all frames to the pose net (and predict all poses) together
             if self.opt.pose_model_type in ["separate_resnet", "posecnn"]:
                 pose_inputs = torch.cat(
-                    [inputs[("color_aug", i, 0)] for i in self.opt.frame_ids if i != "s"], 1)
+                    [
+                        inputs[("color_aug", i, 0)]
+                        for i in self.opt.frame_ids
+                        if i != "s"
+                    ],
+                    1,
+                )
 
                 if self.opt.pose_model_type == "separate_resnet":
                     pose_inputs = [self.models["pose_encoder"](pose_inputs)]
@@ -313,30 +451,35 @@ class Trainer:
                     outputs[("axisangle", 0, f_i)] = axisangle
                     outputs[("translation", 0, f_i)] = translation
                     outputs[("cam_T_cam", 0, f_i)] = transformation_from_parameters(
-                        axisangle[:, i], translation[:, i])
+                        axisangle[:, i], translation[:, i]
+                    )
 
         return outputs
 
-    def val(self):
-        """Validate the model on a single minibatch
-        """
+    def val_epoch(self):
+        """Run validation over the full validation loader and return average val loss"""
         self.set_eval()
-        try:
-            inputs = self.val_iter.next()
-        except StopIteration:
-            self.val_iter = iter(self.val_loader)
-            inputs = self.val_iter.next()
+
+        val_losses = []
 
         with torch.no_grad():
-            outputs, losses = self.process_batch(inputs)
+            for batch_idx, inputs in enumerate(self.val_loader):
+                outputs, losses = self.process_batch(inputs)
 
-            if "depth_gt" in inputs:
-                self.compute_depth_losses(inputs, outputs, losses)
+                if "depth_gt" in inputs:
+                    self.compute_depth_losses(inputs, outputs, losses)
 
-            self.log("val", inputs, outputs, losses)
-            del inputs, outputs, losses
+                val_losses.append(losses["loss"].item())
+
+                # only log images/scalars from the first validation batch each epoch
+                if batch_idx == 0:
+                    self.log("val", inputs, outputs, losses)
+
+                del inputs, outputs, losses
 
         self.set_train()
+
+        return float(np.mean(val_losses))
 
     def generate_images_pred(self, inputs, outputs):
         """Generate the warped (reprojected) color images for a minibatch.
@@ -348,7 +491,11 @@ class Trainer:
                 source_scale = scale
             else:
                 disp = F.interpolate(
-                    disp, [self.opt.height, self.opt.width], mode="bilinear", align_corners=False)
+                    disp,
+                    [self.opt.height, self.opt.width],
+                    mode="bilinear",
+                    align_corners=False,
+                )
                 source_scale = 0
 
             _, depth = disp_to_depth(disp, self.opt.min_depth, self.opt.max_depth)
@@ -372,27 +519,33 @@ class Trainer:
                     mean_inv_depth = inv_depth.mean(3, True).mean(2, True)
 
                     T = transformation_from_parameters(
-                        axisangle[:, 0], translation[:, 0] * mean_inv_depth[:, 0], frame_id < 0)
+                        axisangle[:, 0],
+                        translation[:, 0] * mean_inv_depth[:, 0],
+                        frame_id < 0,
+                    )
 
                 cam_points = self.backproject_depth[source_scale](
-                    depth, inputs[("inv_K", source_scale)])
+                    depth, inputs[("inv_K", source_scale)]
+                )
                 pix_coords = self.project_3d[source_scale](
-                    cam_points, inputs[("K", source_scale)], T)
+                    cam_points, inputs[("K", source_scale)], T
+                )
 
                 outputs[("sample", frame_id, scale)] = pix_coords
 
                 outputs[("color", frame_id, scale)] = F.grid_sample(
                     inputs[("color", frame_id, source_scale)],
                     outputs[("sample", frame_id, scale)],
-                    padding_mode="border")
+                    padding_mode="border",
+                )
 
                 if not self.opt.disable_automasking:
-                    outputs[("color_identity", frame_id, scale)] = \
-                        inputs[("color", frame_id, source_scale)]
+                    outputs[("color_identity", frame_id, scale)] = inputs[
+                        ("color", frame_id, source_scale)
+                    ]
 
     def compute_reprojection_loss(self, pred, target):
-        """Computes reprojection loss between a batch of predicted and target images
-        """
+        """Computes reprojection loss between a batch of predicted and target images"""
         abs_diff = torch.abs(target - pred)
         l1_loss = abs_diff.mean(1, True)
 
@@ -405,8 +558,7 @@ class Trainer:
         return reprojection_loss
 
     def compute_losses(self, inputs, outputs):
-        """Compute the reprojection and smoothness losses for a minibatch
-        """
+        """Compute the reprojection and smoothness losses for a minibatch"""
         losses = {}
         total_loss = 0
 
@@ -434,12 +586,17 @@ class Trainer:
                 for frame_id in self.opt.frame_ids[1:]:
                     pred = inputs[("color", frame_id, source_scale)]
                     identity_reprojection_losses.append(
-                        self.compute_reprojection_loss(pred, target))
+                        self.compute_reprojection_loss(pred, target)
+                    )
 
-                identity_reprojection_losses = torch.cat(identity_reprojection_losses, 1)
+                identity_reprojection_losses = torch.cat(
+                    identity_reprojection_losses, 1
+                )
 
                 if self.opt.avg_reprojection:
-                    identity_reprojection_loss = identity_reprojection_losses.mean(1, keepdim=True)
+                    identity_reprojection_loss = identity_reprojection_losses.mean(
+                        1, keepdim=True
+                    )
                 else:
                     # save both images, and do min all at once below
                     identity_reprojection_loss = identity_reprojection_losses
@@ -449,8 +606,11 @@ class Trainer:
                 mask = outputs["predictive_mask"]["disp", scale]
                 if not self.opt.v1_multiscale:
                     mask = F.interpolate(
-                        mask, [self.opt.height, self.opt.width],
-                        mode="bilinear", align_corners=False)
+                        mask,
+                        [self.opt.height, self.opt.width],
+                        mode="bilinear",
+                        align_corners=False,
+                    )
 
                 reprojection_losses *= mask
 
@@ -465,10 +625,14 @@ class Trainer:
 
             if not self.opt.disable_automasking:
                 # add random numbers to break ties
-                identity_reprojection_loss += torch.randn(
-                    identity_reprojection_loss.shape, device=self.device) * 0.00001
+                identity_reprojection_loss += (
+                    torch.randn(identity_reprojection_loss.shape, device=self.device)
+                    * 0.00001
+                )
 
-                combined = torch.cat((identity_reprojection_loss, reprojection_loss), dim=1)
+                combined = torch.cat(
+                    (identity_reprojection_loss, reprojection_loss), dim=1
+                )
             else:
                 combined = reprojection_loss
 
@@ -479,7 +643,8 @@ class Trainer:
 
             if not self.opt.disable_automasking:
                 outputs["identity_selection/{}".format(scale)] = (
-                    idxs > identity_reprojection_loss.shape[1] - 1).float()
+                    idxs > identity_reprojection_loss.shape[1] - 1
+                ).float()
 
             loss += to_optimise.mean()
 
@@ -487,7 +652,7 @@ class Trainer:
             norm_disp = disp / (mean_disp + 1e-7)
             smooth_loss = get_smooth_loss(norm_disp, color)
 
-            loss += self.opt.disparity_smoothness * smooth_loss / (2 ** scale)
+            loss += self.opt.disparity_smoothness * smooth_loss / (2**scale)
             total_loss += loss
             losses["loss/{}".format(scale)] = loss
 
@@ -502,8 +667,13 @@ class Trainer:
         so is only used to give an indication of validation performance
         """
         depth_pred = outputs[("depth", 0, 0)]
-        depth_pred = torch.clamp(F.interpolate(
-            depth_pred, [375, 1242], mode="bilinear", align_corners=False), 1e-3, 80)
+        depth_pred = torch.clamp(
+            F.interpolate(
+                depth_pred, [375, 1242], mode="bilinear", align_corners=False
+            ),
+            1e-3,
+            80,
+        )
         depth_pred = depth_pred.detach()
 
         depth_gt = inputs["depth_gt"]
@@ -526,89 +696,114 @@ class Trainer:
             losses[metric] = np.array(depth_errors[i].cpu())
 
     def log_time(self, batch_idx, duration, loss):
-        """Print a logging statement to the terminal
-        """
+        """Print a logging statement to the terminal"""
         samples_per_sec = self.opt.batch_size / duration
         time_sofar = time.time() - self.start_time
         training_time_left = (
-            self.num_total_steps / self.step - 1.0) * time_sofar if self.step > 0 else 0
-        print_string = "epoch {:>3} | batch {:>6} | examples/s: {:5.1f}" + \
-            " | loss: {:.5f} | time elapsed: {} | time left: {}"
-        print(print_string.format(self.epoch, batch_idx, samples_per_sec, loss,
-                                  sec_to_hm_str(time_sofar), sec_to_hm_str(training_time_left)))
+            (self.num_total_steps / self.step - 1.0) * time_sofar
+            if self.step > 0
+            else 0
+        )
+        print_string = (
+            "epoch {:>3} | batch {:>6} | examples/s: {:5.1f}"
+            + " | loss: {:.5f} | time elapsed: {} | time left: {}"
+        )
+        print(
+            print_string.format(
+                self.epoch,
+                batch_idx,
+                samples_per_sec,
+                loss,
+                sec_to_hm_str(time_sofar),
+                sec_to_hm_str(training_time_left),
+            )
+        )
 
     def log(self, mode, inputs, outputs, losses):
-        """Write an event to the tensorboard events file
-        """
+        """Write an event to the tensorboard events file"""
         writer = self.writers[mode]
         for l, v in losses.items():
-            writer.add_scalar("{}".format(l), v, self.step)
+            if torch.is_tensor(v):
+                writer.add_scalar("{}".format(l), v.detach().cpu().item(), self.step)
+            else:
+                writer.add_scalar("{}".format(l), float(v), self.step)
 
         for j in range(min(4, self.opt.batch_size)):  # write a maxmimum of four images
             for s in self.opt.scales:
                 for frame_id in self.opt.frame_ids:
                     writer.add_image(
                         "color_{}_{}/{}".format(frame_id, s, j),
-                        inputs[("color", frame_id, s)][j].data, self.step)
+                        inputs[("color", frame_id, s)][j].data,
+                        self.step,
+                    )
                     if s == 0 and frame_id != 0:
                         writer.add_image(
                             "color_pred_{}_{}/{}".format(frame_id, s, j),
-                            outputs[("color", frame_id, s)][j].data, self.step)
+                            outputs[("color", frame_id, s)][j].data,
+                            self.step,
+                        )
 
                 writer.add_image(
                     "disp_{}/{}".format(s, j),
-                    normalize_image(outputs[("disp", s)][j]), self.step)
+                    normalize_image(outputs[("disp", s)][j]),
+                    self.step,
+                )
 
                 if self.opt.predictive_mask:
                     for f_idx, frame_id in enumerate(self.opt.frame_ids[1:]):
                         writer.add_image(
                             "predictive_mask_{}_{}/{}".format(frame_id, s, j),
-                            outputs["predictive_mask"][("disp", s)][j, f_idx][None, ...],
-                            self.step)
+                            outputs["predictive_mask"][("disp", s)][j, f_idx][
+                                None, ...
+                            ],
+                            self.step,
+                        )
 
                 elif not self.opt.disable_automasking:
                     writer.add_image(
                         "automask_{}/{}".format(s, j),
-                        outputs["identity_selection/{}".format(s)][j][None, ...], self.step)
+                        outputs["identity_selection/{}".format(s)][j][None, ...],
+                        self.step,
+                    )
 
     def save_opts(self):
-        """Save options to disk so we know what we ran this experiment with
-        """
+        """Save options to disk so we know what we ran this experiment with"""
         models_dir = os.path.join(self.log_path, "models")
         if not os.path.exists(models_dir):
             os.makedirs(models_dir)
         to_save = self.opt.__dict__.copy()
 
-        with open(os.path.join(models_dir, 'opt.json'), 'w') as f:
+        with open(os.path.join(models_dir, "opt.json"), "w") as f:
             json.dump(to_save, f, indent=2)
 
     def save_model(self):
-        """Save model weights to disk
-        """
-        save_folder = os.path.join(self.log_path, "models", "weights_{}".format(self.epoch))
+        """Save model weights to disk"""
+        save_folder = os.path.join(
+            self.log_path, "models", "weights_{}".format(self.epoch)
+        )
         if not os.path.exists(save_folder):
             os.makedirs(save_folder)
 
         for model_name, model in self.models.items():
             save_path = os.path.join(save_folder, "{}.pth".format(model_name))
             to_save = model.state_dict()
-            if model_name == 'encoder':
+            if model_name == "encoder":
                 # save the sizes - these are needed at prediction time
-                to_save['height'] = self.opt.height
-                to_save['width'] = self.opt.width
-                to_save['use_stereo'] = self.opt.use_stereo
+                to_save["height"] = self.opt.height
+                to_save["width"] = self.opt.width
+                to_save["use_stereo"] = self.opt.use_stereo
             torch.save(to_save, save_path)
 
         save_path = os.path.join(save_folder, "{}.pth".format("adam"))
         torch.save(self.model_optimizer.state_dict(), save_path)
 
     def load_model(self):
-        """Load model(s) from disk
-        """
+        """Load model(s) from disk"""
         self.opt.load_weights_folder = os.path.expanduser(self.opt.load_weights_folder)
 
-        assert os.path.isdir(self.opt.load_weights_folder), \
-            "Cannot find folder {}".format(self.opt.load_weights_folder)
+        assert os.path.isdir(
+            self.opt.load_weights_folder
+        ), "Cannot find folder {}".format(self.opt.load_weights_folder)
         print("loading model from folder {}".format(self.opt.load_weights_folder))
 
         for n in self.opt.models_to_load:
@@ -616,7 +811,9 @@ class Trainer:
             path = os.path.join(self.opt.load_weights_folder, "{}.pth".format(n))
             model_dict = self.models[n].state_dict()
             pretrained_dict = torch.load(path)
-            pretrained_dict = {k: v for k, v in pretrained_dict.items() if k in model_dict}
+            pretrained_dict = {
+                k: v for k, v in pretrained_dict.items() if k in model_dict
+            }
             model_dict.update(pretrained_dict)
             self.models[n].load_state_dict(model_dict)
 
@@ -628,3 +825,83 @@ class Trainer:
             self.model_optimizer.load_state_dict(optimizer_dict)
         else:
             print("Cannot find Adam weights so Adam is randomly initialized")
+
+    def compute_booster_errors(self, gt, pred):
+        thresh = np.maximum((gt / pred), (pred / gt))
+        a1 = (thresh < 1.25).mean()
+        a2 = (thresh < 1.25**2).mean()
+        a3 = (thresh < 1.25**3).mean()
+
+        rmse = np.sqrt(((gt - pred) ** 2).mean())
+        rmse_log = np.sqrt(((np.log(gt) - np.log(pred)) ** 2).mean())
+        abs_rel = np.mean(np.abs(gt - pred) / gt)
+        sq_rel = np.mean(((gt - pred) ** 2) / gt)
+
+        return np.array([abs_rel, sq_rel, rmse, rmse_log, a1, a2, a3], dtype=np.float64)
+
+    def val_epoch_rmse(self):
+        """Run GT-based Booster validation and return mean RMSE."""
+        if self.val_metric_loader is None:
+            return None
+
+        self.set_eval()
+        sample_errors = []
+
+        with torch.no_grad():
+            for data in self.val_metric_loader:
+                image = data["image"].to(self.device)  # [1,3,H,W]
+                disp_gt = data["disp_gt"].numpy()[0]  # [H_gt,W_gt]
+                fx = float(data["fx"].numpy()[0])
+                baseline = float(data["baseline"].numpy()[0])
+
+                output = self.models["depth"](self.models["encoder"](image))
+                pred_disp, _ = disp_to_depth(
+                    output[("disp", 0)], self.opt.min_depth, self.opt.max_depth
+                )
+                pred_disp = pred_disp.cpu().numpy()[0, 0]  # [H,W]
+
+                gt_h, gt_w = disp_gt.shape[:2]
+                pred_disp = cv2.resize(pred_disp, (gt_w, gt_h))
+                pred_depth = 1.0 / np.maximum(pred_disp, 1e-12)
+
+                valid_mask = np.isfinite(disp_gt) & (disp_gt > 0)
+                if not np.any(valid_mask):
+                    continue
+
+                gt_depth = np.zeros_like(disp_gt, dtype=np.float32)
+                gt_depth[valid_mask] = (fx * baseline) / disp_gt[valid_mask]
+
+                pred_depth_valid = pred_depth[valid_mask]
+                gt_depth_valid = gt_depth[valid_mask]
+
+                # Monocular median scaling, same as your evaluator
+                ratio = np.median(gt_depth_valid) / np.median(pred_depth_valid)
+                pred_depth_valid = pred_depth_valid * ratio
+
+                pred_depth_valid = np.clip(
+                    pred_depth_valid, self.opt.min_depth, self.opt.max_depth
+                )
+                gt_depth_valid = np.clip(
+                    gt_depth_valid, self.opt.min_depth, self.opt.max_depth
+                )
+
+                errors = self.compute_booster_errors(gt_depth_valid, pred_depth_valid)
+                sample_errors.append(errors)
+
+        self.set_train()
+
+        if len(sample_errors) == 0:
+            return None
+
+        mean_errors = np.array(sample_errors).mean(0)
+
+        metrics = {
+            "abs_rel": float(mean_errors[0]),
+            "sq_rel": float(mean_errors[1]),
+            "rmse": float(mean_errors[2]),
+            "rmse_log": float(mean_errors[3]),
+            "a1": float(mean_errors[4]),
+            "a2": float(mean_errors[5]),
+            "a3": float(mean_errors[6]),
+        }
+        return metrics
