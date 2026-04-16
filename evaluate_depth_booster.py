@@ -90,6 +90,11 @@ def parse_args():
     )
     parser.add_argument("--no_cuda", action="store_true")
     parser.add_argument("--post_process", action="store_true")
+    parser.add_argument(
+        "--use_uncertainty",
+        action="store_true",
+        help="Set if the model was trained with --use_uncertainty (loads uncertainty head weights)",
+    )
     parser.add_argument("--save_pred_disps", action="store_true")
     parser.add_argument("--pred_disps_out", type=str, default=None)
     parser.add_argument("--metrics_out", type=str, default=None)
@@ -175,7 +180,10 @@ def main():
     )
 
     encoder = networks.ResnetEncoder(opt.num_layers, False)
-    depth_decoder = networks.DepthDecoder(encoder.num_ch_enc)
+    depth_decoder = networks.DepthDecoder(
+        encoder.num_ch_enc,
+        use_uncertainty=opt.use_uncertainty,
+    )
 
     model_dict = encoder.state_dict()
     encoder.load_state_dict({k: v for k, v in encoder_dict.items() if k in model_dict})

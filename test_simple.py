@@ -60,6 +60,12 @@ def parse_args():
         "makes sense for stereo-trained KITTI models).",
         action="store_true",
     )
+    parser.add_argument(
+        "--use_uncertainty",
+        help="if set, loads the uncertainty head and saves a sigma heatmap "
+             "alongside each disparity output",
+        action="store_true",
+    )
 
     return parser.parse_args()
 
@@ -104,7 +110,8 @@ def test_simple(args):
 
     print("   Loading pretrained decoder")
     depth_decoder = networks.DepthDecoder(
-        num_ch_enc=encoder.num_ch_enc, scales=range(4)
+        num_ch_enc=encoder.num_ch_enc, scales=range(4),
+        use_uncertainty=args.use_uncertainty,
     )
 
     loaded_dict = torch.load(depth_decoder_path, map_location=device)
@@ -191,6 +198,27 @@ def test_simple(args):
             )
             print("   - {}".format(name_dest_im))
             print("   - {}".format(name_dest_npy))
+
+            # Save uncertainty heatmap when the model was trained with --use_uncertainty.
+            # sigma = exp(0.5 * log_var); high values = high uncertainty (specular/reflective).
+            if args.use_uncertainty and ("log_var", 0) in outputs:
+                log_var = outputs[("log_var", 0)]
+                log_var_resized = torch.nn.functional.interpolate(
+                    log_var,
+                    (original_height, original_width),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                sigma_np = torch.exp(0.5 * log_var_resized).squeeze().cpu().numpy()
+                vmax_u = np.percentile(sigma_np, 95)
+                norm_u = mpl.colors.Normalize(vmin=sigma_np.min(), vmax=vmax_u)
+                mapper_u = cm.ScalarMappable(norm=norm_u, cmap="hot")
+                uncertainty_im = (mapper_u.to_rgba(sigma_np)[:, :, :3] * 255).astype(np.uint8)
+                name_dest_uncertainty = os.path.join(
+                    output_directory, "{}_uncertainty.jpeg".format(output_name)
+                )
+                pil.fromarray(uncertainty_im).save(name_dest_uncertainty)
+                print("   - {}".format(name_dest_uncertainty))
 
     print("-> Done!")
 
