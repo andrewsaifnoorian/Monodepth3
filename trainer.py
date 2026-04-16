@@ -64,7 +64,8 @@ class Trainer:
         self.parameters_to_train += list(self.models["encoder"].parameters())
 
         self.models["depth"] = networks.DepthDecoder(
-            self.models["encoder"].num_ch_enc, self.opt.scales
+            self.models["encoder"].num_ch_enc, self.opt.scales,
+            use_uncertainty=self.opt.use_uncertainty,
         )
         self.models["depth"].to(self.device)
         self.parameters_to_train += list(self.models["depth"].parameters())
@@ -557,6 +558,19 @@ class Trainer:
 
         return reprojection_loss
 
+    def apply_uncertainty_weighting(self, reprojection_loss, log_var):
+        """Apply Poggi et al. (CVPR 2020) NLL uncertainty weighting.
+
+        Replaces the plain photometric error pe with:
+            pe / (2 * sigma^2) + 0.5 * log(sigma^2)
+        where log_var = log(sigma^2).
+
+        High uncertainty (large sigma^2) down-weights the photometric penalty
+        for that pixel while the log regulariser prevents trivial collapse.
+        log_var is broadcast over the per-pixel reprojection loss.
+        """
+        return reprojection_loss * torch.exp(-log_var) * 0.5 + 0.5 * log_var
+
     def compute_losses(self, inputs, outputs):
         """Compute the reprojection and smoothness losses for a minibatch"""
         losses = {}
@@ -622,6 +636,20 @@ class Trainer:
                 reprojection_loss = reprojection_losses.mean(1, keepdim=True)
             else:
                 reprojection_loss = reprojection_losses
+
+            # Poggi uncertainty weighting: modulate the photometric loss with the
+            # per-pixel predicted log-variance so that specular/reflective regions
+            # (where photometric consistency fails) are automatically down-weighted.
+            if self.opt.use_uncertainty and ("log_var", scale) in outputs:
+                log_var = outputs[("log_var", scale)]
+                if not self.opt.v1_multiscale:
+                    log_var = F.interpolate(
+                        log_var,
+                        [self.opt.height, self.opt.width],
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                reprojection_loss = self.apply_uncertainty_weighting(reprojection_loss, log_var)
 
             if not self.opt.disable_automasking:
                 # add random numbers to break ties
@@ -748,6 +776,16 @@ class Trainer:
                     normalize_image(outputs[("disp", s)][j]),
                     self.step,
                 )
+
+                if self.opt.use_uncertainty and ("log_var", s) in outputs:
+                    # Visualise sigma (std-dev) = exp(0.5 * log_var), normalised
+                    log_var = outputs[("log_var", s)][j]
+                    sigma = torch.exp(0.5 * log_var)
+                    writer.add_image(
+                        "uncertainty_{}/{}".format(s, j),
+                        normalize_image(sigma),
+                        self.step,
+                    )
 
                 if self.opt.predictive_mask:
                     for f_idx, frame_id in enumerate(self.opt.frame_ids[1:]):

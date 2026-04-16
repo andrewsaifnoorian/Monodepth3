@@ -15,13 +15,15 @@ from layers import *
 
 
 class DepthDecoder(nn.Module):
-    def __init__(self, num_ch_enc, scales=range(4), num_output_channels=1, use_skips=True):
+    def __init__(self, num_ch_enc, scales=range(4), num_output_channels=1, use_skips=True,
+                 use_uncertainty=False):
         super(DepthDecoder, self).__init__()
 
         self.num_output_channels = num_output_channels
         self.use_skips = use_skips
         self.upsample_mode = 'nearest'
         self.scales = scales
+        self.use_uncertainty = use_uncertainty
 
         self.num_ch_enc = num_ch_enc
         self.num_ch_dec = np.array([16, 32, 64, 128, 256])
@@ -43,6 +45,10 @@ class DepthDecoder(nn.Module):
 
         for s in self.scales:
             self.convs[("dispconv", s)] = Conv3x3(self.num_ch_dec[s], self.num_output_channels)
+            if self.use_uncertainty:
+                # Parallel log-variance head (Poggi et al. 2020).
+                # Output is unconstrained log(sigma^2); no sigmoid.
+                self.convs[("uncertconv", s)] = Conv3x3(self.num_ch_dec[s], self.num_output_channels)
 
         self.decoder = nn.ModuleList(list(self.convs.values()))
         self.sigmoid = nn.Sigmoid()
@@ -61,5 +67,10 @@ class DepthDecoder(nn.Module):
             x = self.convs[("upconv", i, 1)](x)
             if i in self.scales:
                 self.outputs[("disp", i)] = self.sigmoid(self.convs[("dispconv", i)](x))
+                if self.use_uncertainty:
+                    # log(sigma^2) — clamped to [-10, 10] for numerical stability
+                    self.outputs[("log_var", i)] = torch.clamp(
+                        self.convs[("uncertconv", i)](x), -10, 10
+                    )
 
         return self.outputs

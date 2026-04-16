@@ -254,6 +254,15 @@ class MonodepthOptions:
             "from the original monodepth paper",
             action="store_true",
         )
+
+        # UNCERTAINTY options (Poggi et al. 2020)
+        self.parser.add_argument(
+            "--use_uncertainty",
+            help="if set, adds a predictive uncertainty head (log-variance) to the depth "
+                 "decoder and trains with an NLL photometric loss that down-weights "
+                 "specular/reflective pixels automatically (Poggi et al., CVPR 2020)",
+            action="store_true",
+        )
         self.parser.add_argument(
             "--gt_data_path",
             type=str,
